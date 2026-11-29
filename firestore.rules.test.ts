@@ -701,6 +701,35 @@ export async function runFirestoreEmulatorTests(options?: {
     }
 
     // -------------------------------------------------------------------------
+    // Test fixture seed (authorized by lead, Phase 0 adjudication): the
+    // trusted-admin registry entry for the #22 actor.
+    //
+    // isAdmin() in firestore.rules authorizes this actor via the admins
+    // registry path
+    //   exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+    // because the test administrator's email (greg.zeeman@gmail.com) is
+    // intentionally NOT on the hardcoded admin-email allowlist. The suite
+    // previously never seeded this document, so #22 failed with
+    // PERMISSION_DENIED at its first isAdmin()-gated operation and #7
+    // cascaded (the verified_ownerships lock is created inside #22).
+    //
+    // Seed shape mirrors the production admin record defined by the rules'
+    // isValidAdminRecord(): {uid, email, grantedAt}. No permissions are
+    // broadened and firestore.rules is not modified.
+    //
+    // NOTE: /verified_ownerships/unclaimed-preschool-kzn is deliberately NOT
+    // seeded here. #7 must exercise the real sequence: admin approval ->
+    // ownership lock creation (inside #22) -> legitimate dispute.
+    // -------------------------------------------------------------------------
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'admins', 'admin_uid_1'), {
+        uid: 'admin_uid_1',
+        email: 'greg.zeeman@gmail.com',
+        grantedAt: serverTimestamp(),
+      });
+    });
+
+    // -------------------------------------------------------------------------
     // Phase 1A #6 / Phase 1B #22: Trusted administrator/server flow remains valid
     // -------------------------------------------------------------------------
     try {
