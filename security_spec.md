@@ -1,25 +1,28 @@
 # Security Specification & Payload-First TDD (`security_spec.md`)
 
-## 1. Data Invariants
+## 1. Data Invariants (Phase 1A Hardened Ownership Architecture)
 1. **Identity Integrity**: Every user-authored claim (`claimantUid`), dispute (`challengerUid`), verified ownership (`ownerUid`), audit log (`actorUid`), funding workspace (`uid`), and grant proposal draft (`ownerUid`) must match `request.auth.uid` with `request.auth.token.email_verified == true`.
-2. **Anti-Hijack Ownership Lock**: Once `/verified_ownerships/{schoolSlug}` exists, no non-admin user other than `existing().ownerUid` may update it, and even the owner cannot mutate `ownerUid`, `verificationMethod`, `sourceClaimId`, or `verifiedAt`.
-3. **No Self-Approval of Manual Claims**: A non-admin user creating an `/ownership_claims/{claimId}` with `verificationMethod: "admin_document_review"` must set `status: "pending_review"`. Only Platform Admins can transition a claim to `approved` or `rejected`.
-4. **Domain Match Anti-Webmail Guard**: Direct client creation of `/verified_ownerships/{schoolSlug}` using `domain_match` requires `request.auth.token.email_verified == true`, a non-webmail `verifiedDomain`, and an email matching `@<verifiedDomain>`.
-5. **Dispute Consistency**: Creating `/ownership_disputes/{disputeId}` requires `/verified_ownerships/{schoolSlug}` to exist, `currentOwnerUid` to match the live owner, `challengerUid != currentOwnerUid`, and `status == "open"`.
-6. **PII & Financial Workspace Isolation**: `/users/{userId}`, `/ownership_claims/{claimId}`, `/ownership_disputes/{disputeId}`, `/funding_workspaces/{userId}`, and `/grant_proposals/{proposalId}` are strictly readable and writable only by the owner (`userId` / `ownerUid`) or Platform Admins.
-7. **Immutable Audit Trail**: `/verification_audit_logs/{logId}` is append-only (`update` and `delete` always denied).
-8. **Temporal Integrity**: All `createdAt` / `updatedAt` / `verifiedAt` timestamps must strictly equal `request.time`.
+2. **Admin-Only Verified Ownership Creation & Locking**: Non-admin clients may **NEVER** create a `/verified_ownerships/{schoolSlug}` document or approve/transfer/revoke ownership through direct Firestore writes. Only trusted administrators (`isAdmin()`) may create `/verified_ownerships/{schoolSlug}`. Once created, no non-admin user other than `existing().ownerUid` may update editable profile fields, and even the owner cannot mutate `ownerUid`, `verificationMethod`, `sourceClaimId`, `lockStatus`, `activeDisputeId`, or `verifiedAt`.
+3. **No Self-Approval of Any Ownership Claim**: Non-admin users creating `/ownership_claims/{claimId}` under any verification method (`phone_otp`, `domain_match`, or `admin_document_review`) must set `status: "pending_review"`, must omit `reviewedBy` and `reviewNotes`, and cannot submit claims against schools that already have an active `/verified_ownerships/{schoolSlug}` lock. Client-supplied `verificationProofHash` is never treated as proof of verification. Only Platform Admins (`isAdmin()`) can update `/ownership_claims/{claimId}` to `approved` or `rejected`.
+4. **Domain Match & Subdomain Consistency (Phase 1B Part A)**: Submitting a pending `/ownership_claims/{claimId}` with `verificationMethod: "domain_match"` requires `request.auth.token.email_verified == true`, a non-webmail `verifiedDomain` matching the school's authoritative domain, and an authenticated email domain matching either `@<verifiedDomain>` (exact) or `@<subdomain>.<verifiedDomain>` (dot-delimited subdomain), while blocking webmail domains and their subdomains (`gmail.com`, `*.gmail.com`, etc.). Even with a matching domain or subdomain, a non-admin client cannot self-approve a claim or create a `/verified_ownerships/{schoolSlug}` lock.
+5. **Server-Only Persistent Verification Collections (Phase 1B Parts B–J)**: `/verification_challenges/{challengeId}`, `/verification_proofs/{proofId}`, and `/verification_rate_limits/{rateKey}` are strictly server-only (`allow read, write: if false;` in `firestore.rules`). Clients can NEVER read, create, modify, consume, extend expiry, or forge OTP challenges, verification proofs, or rate-limit records.
+6. **Dispute Consistency**: Creating `/ownership_disputes/{disputeId}` requires `/verified_ownerships/{schoolSlug}` to exist, `currentOwnerUid` to match the live owner, `challengerUid != currentOwnerUid`, and `status == "open"`.
+7. **PII & Financial Workspace Isolation**: `/users/{userId}`, `/ownership_claims/{claimId}`, `/ownership_disputes/{disputeId}`, `/funding_workspaces/{userId}`, and `/grant_proposals/{proposalId}` are strictly readable and writable only by the owner (`userId` / `ownerUid`) or Platform Admins.
+8. **Immutable & Role-Gated Audit Trail**: `/verification_audit_logs/{logId}` is append-only (`update` and `delete` always denied). Non-admin users may only create `'claim_submitted'` and `'dispute_opened'` audit entries; administrative actions (`'claim_auto_verified'`, `'claim_approved'`, `'claim_rejected'`, `'dispute_upheld'`, `'ownership_transferred'`, `'ownership_revoked'`) strictly require `isAdmin()`.
+9. **Temporal Integrity**: All `createdAt` / `updatedAt` / `verifiedAt` timestamps must strictly equal `request.time`.
 
-## 2. The "Dirty Dozen" Adversarial Payloads
+## 2. The "Dirty Dozen" Adversarial Payloads & Phase 1A / 1B Verification Suite
 1. **Self-Promote to Admin on Signup**: `POST /users/{uid}` with `role: "Admin"`.
 2. **Shadow Field Injection on User Profile**: `UPDATE /users/{uid}` injecting `{ isAdmin: true }`.
 3. **Email Spoofing Admin Bypass**: Unverified token (`email_verified: false`) with email `Somacebomedia@gmail.com` attempting to read `/ownership_claims`.
 4. **Unauthenticated Claim Creation**: Anonymous write to `/ownership_claims/claim_1`.
-5. **Self-Approved Document Claim**: Non-admin creating `/ownership_claims/claim_2` with `verificationMethod: "admin_document_review"` and `status: "approved"`.
-6. **Hijack Already-Locked School**: Attacker B attempting `create` or `update` on `/verified_ownerships/little-ashford` owned by Owner A.
-7. **Webmail Domain Match Spoof**: User with `random@gmail.com` attempting `create` on `/verified_ownerships/school-a` with `verificationMethod: "domain_match"` and `verifiedDomain: "gmail.com"`.
-8. **Owner Privilege Escalation on Locked School**: Verified Owner A attempting to change `ownerUid` or `lockStatus` to bypass an active dispute.
-9. **Orphaned Dispute Creation**: User attempting to open `/ownership_disputes/disp_1` for an unclaimed school that does not exist in `/verified_ownerships`.
-10. **Self-Dispute Spoofing**: Owner A attempting to open a dispute against themselves (`challengerUid == currentOwnerUid`).
+5. **Non-Admin Approved `phone_otp` Claim (Phase 1A #1)**: Normal authenticated user attempting `create` on `/ownership_claims/claim_otp_forged` with `verificationMethod: "phone_otp"`, `status: "approved"`, and a forged 64-char hex `verificationProofHash`.
+6. **Non-Admin Direct `verified_ownerships` Lock Creation (Phase 1A #2 / Phase 1B #21)**: Normal authenticated user attempting `create` on `/verified_ownerships/little-ashford` with `verificationMethod: "phone_otp"`.
+7. **Custom-Domain Forged `domain_match` Ownership (Phase 1A #3)**: Custom-domain user (`principal@attackerdomain.co.za`) attempting `create` on `/verified_ownerships/little-ashford` or approved `/ownership_claims` with `verificationMethod: "domain_match"`.
+8. **Non-Admin Administrative Audit Log Forgery (Phase 1A #4)**: Normal authenticated user attempting `create` on `/verification_audit_logs/log_forged` with `action: "claim_approved"` or `"ownership_revoked"`.
+9. **Client Forgery of Persistent Verification Proof (Phase 1B #18–#20)**: Authenticated client (or admin client via browser SDK) attempting to `create`, `update`, or mark `consumed: true` on `/verification_proofs/{proofId}` or `/verification_challenges/{challengeId}`.
+10. **Orphaned Dispute Creation**: User attempting to open `/ownership_disputes/disp_1` for an unclaimed school that does not exist in `/verified_ownerships`.
 11. **PII Blanket Scraping**: Random signed-in user calling `list` on `/ownership_claims` or `/grant_proposals` without filtering to `claimantUid == request.auth.uid` / `ownerUid == request.auth.uid`.
 12. **Audit Log Tampering & Funding Workspace Hijack**: User attempting to `update` or `delete` `/verification_audit_logs/log_1` or overwrite another owner's `/funding_workspaces/{otherUid}`.
+
+

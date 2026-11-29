@@ -644,6 +644,246 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "VerificationChallenge": {
+      "title": "VerificationChallenge",
+      "description": "Server-authoritative persistent OTP verification challenge record bound to uid, schoolSlug, method, and hashed OTP. Strictly server-only.",
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolSlug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "verificationMethod": {
+          "type": "string",
+          "enum": ["phone_otp"]
+        },
+        "targetMaskedPhone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "targetPhoneHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "codeHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "expiresAt": {
+          "type": "number"
+        },
+        "attemptCount": {
+          "type": "number"
+        },
+        "maxAttempts": {
+          "type": "number"
+        },
+        "consumed": {
+          "type": "boolean"
+        },
+        "consumedAt": {
+          "type": "number"
+        },
+        "proofId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "deliveryMode": {
+          "type": "string",
+          "enum": ["live", "sandbox_preview"]
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "cooldownUntil": {
+          "type": "number"
+        },
+        "rateLimitKey": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "challengeId",
+        "uid",
+        "schoolSlug",
+        "verificationMethod",
+        "targetMaskedPhone",
+        "targetPhoneHash",
+        "codeHash",
+        "createdAt",
+        "expiresAt",
+        "attemptCount",
+        "maxAttempts",
+        "consumed",
+        "deliveryMode",
+        "cooldownUntil"
+      ]
+    },
+    "VerificationProof": {
+      "title": "VerificationProof",
+      "description": "Server-authoritative persistent verification evidence created upon successful OTP or domain verification. Single-use and bound to uid and schoolSlug. Strictly server-only.",
+      "type": "object",
+      "properties": {
+        "proofId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "proofHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolSlug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "verificationMethod": {
+          "type": "string",
+          "enum": ["phone_otp", "domain_match"]
+        },
+        "challengeId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "targetIdentity": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "targetIdentityHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "verifiedDomain": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "maskedTargetPhone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "deliveryMode": {
+          "type": "string",
+          "enum": ["live", "sandbox_preview"]
+        },
+        "verifiedAt": {
+          "type": "number"
+        },
+        "expiresAt": {
+          "type": "number"
+        },
+        "consumed": {
+          "type": "boolean"
+        },
+        "consumedAt": {
+          "type": "number"
+        },
+        "consumedByClaimId": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "proofId",
+        "proofHash",
+        "uid",
+        "schoolSlug",
+        "verificationMethod",
+        "targetIdentity",
+        "targetIdentityHash",
+        "deliveryMode",
+        "verifiedAt",
+        "expiresAt",
+        "consumed"
+      ]
+    },
+    "VerificationRateLimit": {
+      "title": "VerificationRateLimit",
+      "description": "Server-authoritative persistent rate-limiting and brute-force lockout state for OTP verification requests and attempts. Strictly server-only.",
+      "type": "object",
+      "properties": {
+        "rateKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["user_school", "school", "user"]
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "schoolSlug": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastChallengeAt": {
+          "type": "number"
+        },
+        "cooldownUntil": {
+          "type": "number"
+        },
+        "windowStartedAt": {
+          "type": "number"
+        },
+        "challengesInWindow": {
+          "type": "number"
+        },
+        "failedAttemptsInWindow": {
+          "type": "number"
+        },
+        "lockedUntil": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "rateKey",
+        "scope",
+        "lastChallengeAt",
+        "cooldownUntil",
+        "windowStartedAt",
+        "challengesInWindow",
+        "failedAttemptsInWindow",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -678,6 +918,18 @@
     "/grant_proposals/{proposalId}": {
       "schema": { "$ref": "#/entities/GrantProposalDraft" },
       "description": "Private principal AI grant proposal drafts and motivation letters."
+    },
+    "/verification_challenges/{challengeId}": {
+      "schema": { "$ref": "#/entities/VerificationChallenge" },
+      "description": "Server-only persistent OTP verification challenges."
+    },
+    "/verification_proofs/{proofId}": {
+      "schema": { "$ref": "#/entities/VerificationProof" },
+      "description": "Server-only persistent single-use verification evidence records."
+    },
+    "/verification_rate_limits/{rateKey}": {
+      "schema": { "$ref": "#/entities/VerificationRateLimit" },
+      "description": "Server-only persistent OTP cooldown and brute-force rate limit records."
     }
   }
 }

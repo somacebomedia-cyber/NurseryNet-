@@ -54,7 +54,9 @@ service cloud.firestore {
       return domain is string &&
         domain.size() >= 4 &&
         domain.size() <= 160 &&
-        domain.matches('^[a-z0-9][a-z0-9\\-\\.]+\\.[a-z]{2,}$') &&
+        domain.matches('^[a-z0-9]([a-z0-9\\-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9\\-]*[a-z0-9])?)+$') &&
+        domain.matches('^.+\\.[a-z]{2,}$') &&
+        !domain.matches('^(.*\\.)?(gmail\\.com|googlemail\\.com|outlook\\.com|hotmail\\.com|live\\.com|yahoo\\.com|yahoo\\.co\\.za|icloud\\.com|me\\.com|webmail\\.co\\.za|mweb\\.co\\.za|telkomsa\\.net|vodamail\\.co\\.za|aol\\.com|protonmail\\.com|proton\\.me)$') &&
         !(domain in [
           'gmail.com',
           'googlemail.com',
@@ -75,15 +77,22 @@ service cloud.firestore {
         ]);
     }
 
+    function emailDomainMatchesOfficialDomain(emailDomain, officialDomain) {
+      return isNonWebmailDomain(officialDomain) &&
+        isNonWebmailDomain(emailDomain) && (
+          emailDomain == officialDomain ||
+          (
+            emailDomain.size() > officialDomain.size() + 1 &&
+            emailDomain[emailDomain.size() - officialDomain.size() - 1 : emailDomain.size()] == '.' + officialDomain
+          )
+        );
+    }
+
     function authEmailMatchesDomain(domain) {
       return isNonWebmailDomain(domain) &&
         request.auth.token.email is string &&
         request.auth.token.email.lower().split('@').size() == 2 &&
-        request.auth.token.email.lower().split('@')[1] == domain;
-    }
-
-    function isValidProofHash(val) {
-      return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
+        emailDomainMatchesOfficialDomain(request.auth.token.email.lower().split('@')[1], domain);
     }
 
     function isValidImagesList(data) {
@@ -353,6 +362,8 @@ service cloud.firestore {
         isOwner(userId) &&
         isValidUserProfile(incoming()) &&
         incoming().uid == request.auth.uid &&
+        request.auth.token.email is string &&
+        incoming().email.lower() == request.auth.token.email.lower() &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
@@ -383,6 +394,8 @@ service cloud.firestore {
     }
 
     // 3. Verified Ownerships (Public Lock Registry + Owner-Managed Directory Overrides)
+    // SECURITY HARDENING (Phase 1A & 1B): Only trusted Platform Admins / server authority may create verified_ownerships locks.
+    // Non-admin clients can NEVER directly create, approve, transfer, or revoke ownership locks.
     match /verified_ownerships/{schoolSlug} {
       allow get: if isValidId(schoolSlug);
       allow list: if true;
@@ -392,25 +405,8 @@ service cloud.firestore {
         isValidVerifiedOwnership(incoming()) &&
         incoming().schoolSlug == schoolSlug &&
         incoming().verifiedAt == request.time &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            incoming().ownerUid == request.auth.uid &&
-            incoming().lockStatus == 'locked' &&
-            isValidProofHash(incoming().verificationProofHash) &&
-            (
-              (
-                incoming().verificationMethod == 'domain_match' &&
-                'verifiedDomain' in incoming() &&
-                authEmailMatchesDomain(incoming().verifiedDomain)
-              ) ||
-              (
-                incoming().verificationMethod == 'phone_otp'
-              )
-            ) &&
-            existsAfter(/databases/$(database)/documents/ownership_claims/$(incoming().sourceClaimId))
-          )
-        );
+        incoming().updatedAt == request.time &&
+        isAdmin();
 
       allow update: if isVerifiedUser() &&
         isValidId(schoolSlug) &&
@@ -438,6 +434,12 @@ service cloud.firestore {
     }
 
     // 4. Ownership Claims (PII Isolated to Claimant or Admin)
+    // SECURITY HARDENING (Phase 1A, 1A.1 & 1B):
+    // - Non-admin users can only create claims with status == 'pending_review'.
+    // - incoming().claimantEmail must match the verified Firebase Auth token email.
+    // - Client-supplied verificationProofHash is NEVER treated as proof of verification.
+    // - Claims are blocked if an active verified_ownerships lock already exists for schoolSlug.
+    // - Only trusted Platform Admins / server authority may transition a claim to 'approved' or 'rejected'.
     match /ownership_claims/{claimId} {
       allow get: if isValidId(claimId) && (
         isAdmin() ||
@@ -450,25 +452,20 @@ service cloud.firestore {
         isValidOwnershipClaim(incoming()) &&
         incoming().claimId == claimId &&
         incoming().claimantUid == request.auth.uid &&
+        request.auth.token.email is string &&
+        incoming().claimantEmail.lower() == request.auth.token.email.lower() &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time && (
-          (
-            incoming().verificationMethod == 'admin_document_review' &&
-            incoming().status == 'pending_review'
-          ) ||
+        incoming().updatedAt == request.time &&
+        incoming().status == 'pending_review' &&
+        !('reviewedBy' in incoming()) &&
+        !('reviewNotes' in incoming()) &&
+        !exists(/databases/$(database)/documents/verified_ownerships/$(incoming().schoolSlug)) && (
+          incoming().verificationMethod == 'admin_document_review' ||
+          incoming().verificationMethod == 'phone_otp' ||
           (
             incoming().verificationMethod == 'domain_match' &&
-            incoming().status == 'approved' &&
-            isValidProofHash(incoming().verificationProofHash) &&
             'verifiedDomain' in incoming() &&
-            authEmailMatchesDomain(incoming().verifiedDomain) &&
-            !exists(/databases/$(database)/documents/verified_ownerships/$(incoming().schoolSlug))
-          ) ||
-          (
-            incoming().verificationMethod == 'phone_otp' &&
-            incoming().status == 'approved' &&
-            isValidProofHash(incoming().verificationProofHash) &&
-            !exists(/databases/$(database)/documents/verified_ownerships/$(incoming().schoolSlug))
+            authEmailMatchesDomain(incoming().verifiedDomain)
           )
         );
 
@@ -504,6 +501,8 @@ service cloud.firestore {
         isValidOwnershipDispute(incoming()) &&
         incoming().disputeId == disputeId &&
         incoming().challengerUid == request.auth.uid &&
+        request.auth.token.email is string &&
+        incoming().challengerEmail.lower() == request.auth.token.email.lower() &&
         incoming().challengerUid != incoming().currentOwnerUid &&
         incoming().status == 'open' &&
         incoming().createdAt == request.time &&
@@ -527,6 +526,9 @@ service cloud.firestore {
     }
 
     // 6. Verification Audit Logs (Append-Only Immutable Trail)
+    // SECURITY HARDENING (Phase 1A):
+    // - Non-admin users may only create 'claim_submitted' and 'dispute_opened' events.
+    // - Administrative audit events require trusted Platform Admin authorization (isAdmin()).
     match /verification_audit_logs/{logId} {
       allow get: if isValidId(logId) && (
         isAdmin() ||
@@ -539,7 +541,10 @@ service cloud.firestore {
         isValidAuditLog(incoming()) &&
         incoming().logId == logId &&
         incoming().actorUid == request.auth.uid &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time && (
+          isAdmin() ||
+          incoming().action in ['claim_submitted', 'dispute_opened']
+        );
 
       allow update: if false;
       allow delete: if false;
@@ -614,7 +619,25 @@ service cloud.firestore {
       );
     }
 
-    // 9. Connection Health Check (Read-Only Non-Existent Probe)
+    // 9. Persistent OTP Verification Challenges (Strictly Server-Only via Admin SDK)
+    // Clients can NEVER read, create, modify, consume, extend expiry, or mark OTP challenges verified.
+    match /verification_challenges/{challengeId} {
+      allow read, write: if false;
+    }
+
+    // 10. Persistent Verification Proofs / Evidence (Strictly Server-Only via Admin SDK)
+    // Clients can NEVER create verification evidence, modify UID/schoolSlug/method, extend expiry, or mark consumed.
+    match /verification_proofs/{proofId} {
+      allow read, write: if false;
+    }
+
+    // 11. Persistent Verification Rate Limits (Strictly Server-Only via Admin SDK)
+    // Clients can NEVER read, reset, or modify rate-limit cooldowns or brute-force counters.
+    match /verification_rate_limits/{rateKey} {
+      allow read, write: if false;
+    }
+
+    // 12. Connection Health Check (Read-Only Non-Existent Probe)
     match /test/connection {
       allow get: if true;
       allow list, write: if false;

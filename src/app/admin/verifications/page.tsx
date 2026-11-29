@@ -44,6 +44,62 @@ import type { GatewayStatusSummary } from '@/lib/otp-providers';
 
 type AdminTab = 'claims' | 'disputes' | 'registry' | 'audit' | 'gateways';
 
+interface ServerClaimEligibility {
+  foundInDirectory: boolean;
+  schoolSlug: string;
+  schoolName: string;
+  domainMatch: {
+    eligible: boolean;
+    canAutoApproveNow: boolean;
+    officialDomain: string | null;
+    callerEmail: string | null;
+    isWebmail: boolean;
+    reason: string;
+  };
+  claimantDomainVerification?: {
+    authoritativeDomain: string | null;
+    checkedEmail: string | null;
+    checkedEmailDomain: string | null;
+    claimedDomain: string | null;
+    isWebmail: boolean;
+    matchesAuthoritativeDomain: boolean;
+  };
+  claimantPhoneOtpVerification?: {
+    checkedUid: string | null;
+    hasValidPersistentProof: boolean;
+    verifiedProofId: string | null;
+    verifiedAt: number | null;
+    expiresAt: number | null;
+    persistentStoreAvailable: boolean;
+    reason: string;
+  };
+  phoneOtp: {
+    eligible: boolean;
+    hasListedPhoneOnFile?: boolean;
+    liveDeliveryConfigured?: boolean;
+    sandboxOtpAllowed?: boolean;
+    maskedPhone: string | null;
+    reason: string;
+  };
+  manualReview: {
+    eligible: boolean;
+    dsdRegistrationOnFile: string | null;
+    hasNpoOnFile: boolean;
+  };
+}
+
+function getClaimSelectedMethodLabel(method?: string): string {
+  switch (method) {
+    case 'domain_match':
+      return 'Official Domain (Claimant Selected)';
+    case 'phone_otp':
+      return 'Listed Phone OTP (Claimant Selected)';
+    case 'admin_document_review':
+    default:
+      return 'Document Proof (Claimant Selected)';
+  }
+}
+
 export default function AdminVerificationsPage() {
   const { user, loading: authLoading, signInWithGoogle, getIdToken } = useAuth();
   const { toast } = useToast();
@@ -66,6 +122,8 @@ export default function AdminVerificationsPage() {
   const [selectedOwnershipSlug, setSelectedOwnershipSlug] = useState<string | null>(null);
 
   const [reviewerNotes, setReviewerNotes] = useState('');
+  const [claimEligibility, setClaimEligibility] = useState<ServerClaimEligibility | null>(null);
+  const [loadingClaimEligibility, setLoadingClaimEligibility] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
 
@@ -216,6 +274,147 @@ export default function AdminVerificationsPage() {
     [filteredClaims, selectedClaimId]
   );
 
+  const activeClaimSlug = activeClaim?.schoolSlug || '';
+  const activeClaimSchoolName = activeClaim?.schoolName || '';
+  const activeClaimEmail = activeClaim?.claimantEmail || '';
+  const activeClaimDomain = activeClaim?.verifiedDomain || '';
+  const activeClaimUid = activeClaim?.claimantUid || '';
+  const activeClaimProofId = activeClaim?.verificationProofHash || '';
+
+  useEffect(() => {
+    if (!user?.isAdmin || !activeClaimSlug) {
+      setClaimEligibility(null);
+      return;
+    }
+    let cancelled = false;
+    const loadEligibility = async () => {
+      setLoadingClaimEligibility(true);
+      try {
+        const token = await getIdToken();
+        if (cancelled) return;
+        const res = await fetch('/api/verification/eligibility', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            schoolSlug: activeClaimSlug,
+            schoolName: activeClaimSchoolName,
+            claimantEmail: activeClaimEmail,
+            claimedDomain: activeClaimDomain,
+            claimantUid: activeClaimUid,
+            proofId: activeClaimProofId,
+          }),
+        });
+        if (res.ok && !cancelled) {
+          const data: ServerClaimEligibility = await res.json();
+          setClaimEligibility(data);
+        } else if (!cancelled) {
+          setClaimEligibility(null);
+        }
+      } catch {
+        if (!cancelled) setClaimEligibility(null);
+      } finally {
+        if (!cancelled) setLoadingClaimEligibility(false);
+      }
+    };
+    void loadEligibility();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    user?.isAdmin,
+    activeClaimSlug,
+    activeClaimSchoolName,
+    activeClaimEmail,
+    activeClaimDomain,
+    activeClaimUid,
+    activeClaimProofId,
+  ]);
+
+  const isServerConfirmedDomainMatch = useMemo(() => {
+    if (!activeClaim || activeClaim.verificationMethod !== 'domain_match') return false;
+    return Boolean(
+      claimEligibility?.claimantDomainVerification?.authoritativeDomain &&
+        claimEligibility?.claimantDomainVerification?.matchesAuthoritativeDomain === true
+    );
+  }, [activeClaim, claimEligibility]);
+
+  const isServerConfirmedPhoneOtp = useMemo(() => {
+    if (!activeClaim || activeClaim.verificationMethod !== 'phone_otp') return false;
+    return Boolean(claimEligibility?.claimantPhoneOtpVerification?.hasValidPersistentProof === true);
+  }, [activeClaim, claimEligibility]);
+
+  const activeClaimApprovalEvaluation = useMemo(() => {
+    if (!activeClaim) {
+      return { canApprove: false, reason: 'No claim selected.' };
+    }
+    if (loadingClaimEligibility || !claimEligibility) {
+      return { canApprove: false, reason: 'Verifying claim evidence against server directory...' };
+    }
+    const hasManualIds = Boolean(
+      (activeClaim.dsdNumber && activeClaim.dsdNumber.trim().length >= 3) ||
+        (activeClaim.npoNumber && activeClaim.npoNumber.trim().length >= 3) ||
+        (activeClaim.cipcNumber && activeClaim.cipcNumber.trim().length >= 3)
+    );
+    const hasManualNotes = Boolean(
+      activeClaim.proofNotes && activeClaim.proofNotes.trim().length >= 10
+    );
+
+    if (activeClaim.verificationMethod === 'domain_match') {
+      if (!isServerConfirmedDomainMatch) {
+        const authDom = claimEligibility.claimantDomainVerification?.authoritativeDomain;
+        return {
+          canApprove: false,
+          reason: `Approval Blocked: Claimant email (${activeClaim.claimantEmail}) does not match the school's authoritative website domain (${authDom ? '@' + authDom : 'no official website on file'}). Reject this claim or ask the claimant to submit Manual Document Review.`,
+        };
+      }
+      return {
+        canApprove: true,
+        reason: `Server confirmed authoritative domain match (@${claimEligibility.claimantDomainVerification?.authoritativeDomain}).`,
+      };
+    }
+
+    if (activeClaim.verificationMethod === 'phone_otp') {
+      if (!isServerConfirmedPhoneOtp) {
+        return {
+          canApprove: false,
+          reason:
+            'Approval Blocked: No valid, unconsumed, non-expired persistent server-side OTP verification proof exists in Firestore for this claimant UID and schoolSlug. Client-supplied verificationProofHash is never sufficient evidence on its own.',
+        };
+      }
+      return {
+        canApprove: true,
+        reason: `Server confirmed valid, unconsumed persistent Listed Phone OTP verification evidence (${
+          claimEligibility.claimantPhoneOtpVerification?.targetIdentity ||
+          claimEligibility.phoneOtp?.maskedPhone ||
+          'listed phone'
+        }).`,
+      };
+    }
+
+    // admin_document_review
+    if (!hasManualIds && !hasManualNotes) {
+      return {
+        canApprove: false,
+        reason:
+          'Approval Blocked: No DSD, NPO, CIPC registration numbers or supporting proof notes were provided.',
+      };
+    }
+    return {
+      canApprove: true,
+      reason: 'Eligible for Manual Document Review approval after verifying registration records.',
+    };
+  }, [
+    activeClaim,
+    loadingClaimEligibility,
+    claimEligibility,
+    isServerConfirmedDomainMatch,
+    isServerConfirmedPhoneOtp,
+  ]);
+
   const activeDispute = useMemo(
     () =>
       filteredDisputes.find((d) => d.disputeId === selectedDisputeId) ||
@@ -243,23 +442,45 @@ export default function AdminVerificationsPage() {
 
   const handleApproveClaim = async (claim: OwnershipClaimRecord) => {
     if (!user) return;
+    const notes = reviewerNotes.trim();
+    if (!activeClaimApprovalEvaluation.canApprove) {
+      toast({
+        title: 'Claim Cannot Be Approved',
+        description: activeClaimApprovalEvaluation.reason,
+        variant: 'destructive',
+      });
+      return;
+    }
+    if (notes.length < 10) {
+      toast({
+        title: 'Verification Notes Required',
+        description:
+          'Enter at least 10 characters in Reviewer Notes documenting how you verified this claim.',
+        variant: 'destructive',
+      });
+      return;
+    }
     setActionLoading(true);
     try {
+      const token = await getIdToken();
       await adminApproveManualClaim({
         claim,
         adminUid: user.uid,
         adminName: user.name,
-        reviewNotes: reviewerNotes.trim() || 'Verified registration credentials and approved ownership lock.',
+        reviewNotes: notes,
+        adminIdToken: token,
       });
       setReviewerNotes('');
       toast({
         title: 'Ownership Approved & Locked',
         description: `${claim.schoolName} is now locked to ${claim.claimantName}.`,
       });
-    } catch {
+    } catch (err: any) {
       toast({
-        title: 'Approval Failed',
-        description: 'Could not approve claim. Ensure you are signed in as a verified Platform Admin.',
+        title: 'Approval Blocked',
+        description:
+          err?.message ||
+          'Could not approve claim. Ensure the claim has valid server-verified or documentary evidence.',
         variant: 'destructive',
       });
     } finally {
@@ -601,7 +822,7 @@ export default function AdminVerificationsPage() {
                           </div>
                           <div className="text-xs text-muted-foreground truncate">
                             {claim.claimantName} · {claim.claimantRole} ·{' '}
-                            {getVerificationMethodLabel(claim.verificationMethod)}
+                            {getClaimSelectedMethodLabel(claim.verificationMethod)}
                           </div>
                         </div>
                         <div className="text-right shrink-0 space-y-0.5">
@@ -615,10 +836,10 @@ export default function AdminVerificationsPage() {
                             }`}
                           >
                             {claim.status === 'pending_review'
-                              ? 'Pending Review'
+                              ? 'Awaiting Manual Review'
                               : claim.status === 'approved'
-                              ? 'Approved'
-                              : 'Rejected'}
+                              ? 'Approved by Admin'
+                              : 'Rejected by Admin'}
                           </div>
                           <div className="text-[11px] text-muted-foreground tabular-nums">
                             {formatFirestoreTime(claim.createdAt)}
@@ -645,9 +866,85 @@ export default function AdminVerificationsPage() {
                     <p className="text-xs text-muted-foreground">
                       {activeClaim.city || 'South Africa'}
                       {activeClaim.province ? ` · ${activeClaim.province}` : ''} ·{' '}
-                      {getVerificationMethodLabel(activeClaim.verificationMethod)}
+                      {getClaimSelectedMethodLabel(activeClaim.verificationMethod)}
                     </p>
                   </div>
+
+                  {/* 4-Factor Verification & Approval Status Matrix */}
+                  <div className="p-3 rounded-xl bg-muted/35 border border-border space-y-2 text-xs">
+                    <div className="font-bold text-foreground flex items-center justify-between">
+                      <span>Verification &amp; Trust Breakdown</span>
+                      {loadingClaimEligibility && (
+                        <span className="text-[11px] font-normal text-muted-foreground flex items-center gap-1">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          Checking directory...
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex justify-between gap-2 py-1 border-b border-border/50">
+                      <span className="text-muted-foreground">1. Method Selected by Claimant</span>
+                      <span className="font-semibold text-foreground text-right">
+                        {getClaimSelectedMethodLabel(activeClaim.verificationMethod)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2 py-1 border-b border-border/50">
+                      <span className="text-muted-foreground">2. Server Verification Confirmed</span>
+                      <span
+                        className={`font-semibold text-right ${
+                          isServerConfirmedDomainMatch || isServerConfirmedPhoneOtp
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {isServerConfirmedDomainMatch
+                          ? `Server Confirmed: Official Domain (@${claimEligibility?.domainMatch?.officialDomain})`
+                          : isServerConfirmedPhoneOtp
+                          ? `Server Confirmed: Persistent Phone OTP Proof (${claimEligibility?.claimantPhoneOtpVerification?.proofId?.slice(0, 12)}…)`
+                          : activeClaim.verificationMethod === 'phone_otp'
+                          ? 'Unconfirmed in Firestore (No valid persistent OTP proof — approval blocked)'
+                          : activeClaim.verificationMethod === 'domain_match'
+                          ? 'Unconfirmed / Domain Mismatch (Approval blocked)'
+                          : 'Manual Document Review Required'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2 py-1 border-b border-border/50">
+                      <span className="text-muted-foreground">3. Claim Review State</span>
+                      <span className="font-semibold text-foreground text-right">
+                        {activeClaim.status === 'pending_review'
+                          ? 'Awaiting Manual Review'
+                          : activeClaim.status === 'approved'
+                          ? 'Completed — Approved'
+                          : 'Completed — Rejected'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2 pt-0.5">
+                      <span className="text-muted-foreground">4. Administrator Approval</span>
+                      <span
+                        className={`font-bold text-right ${
+                          activeClaim.status === 'approved'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : activeClaim.status === 'rejected'
+                            ? 'text-destructive'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {activeClaim.status === 'approved'
+                          ? `Approved by Admin (${activeClaim.reviewedBy || 'Verified Admin'})`
+                          : activeClaim.status === 'rejected'
+                          ? `Rejected by Admin (${activeClaim.reviewedBy || 'Verified Admin'})`
+                          : 'Not Yet Approved'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {activeClaim.verificationProofHash &&
+                    !isServerConfirmedDomainMatch &&
+                    !isServerConfirmedPhoneOtp && (
+                      <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                        <strong>Unverified Client Proof Reference:</strong> This claim includes a client-supplied{' '}
+                        <code className="font-mono">verificationProofHash</code>, but no matching unconsumed, non-expired persistent verification proof record exists in Firestore for this claimant and school. Under Phase 1B security rules, client-supplied proof references are never trusted without authoritative server-side verification evidence.
+                      </div>
+                    )}
 
                   <div className="space-y-2 text-xs">
                     <div className="flex justify-between py-1 border-b border-border/50">
@@ -655,15 +952,31 @@ export default function AdminVerificationsPage() {
                       <span className="font-semibold text-foreground">{activeClaim.claimantName}</span>
                     </div>
                     <div className="flex justify-between py-1 border-b border-border/50">
-                      <span className="text-muted-foreground">Verified Email</span>
+                      <span className="text-muted-foreground">Verified Auth Email</span>
                       <span className="font-mono text-foreground">{activeClaim.claimantEmail}</span>
                     </div>
                     <div className="flex justify-between py-1 border-b border-border/50">
-                      <span className="text-muted-foreground">Phone</span>
+                      <span className="text-muted-foreground">Claimant Phone</span>
                       <span className="font-mono tabular-nums text-foreground">
                         {activeClaim.claimantPhone || activeClaim.maskedTargetPhone || 'Not provided'}
                       </span>
                     </div>
+                    {claimEligibility?.phoneOtp?.maskedPhone && (
+                      <div className="flex justify-between py-1 border-b border-border/50">
+                        <span className="text-muted-foreground">Directory Listed Phone (Server)</span>
+                        <span className="font-mono tabular-nums font-bold text-foreground">
+                          {claimEligibility.phoneOtp.maskedPhone}
+                        </span>
+                      </div>
+                    )}
+                    {claimEligibility?.domainMatch?.officialDomain && (
+                      <div className="flex justify-between py-1 border-b border-border/50">
+                        <span className="text-muted-foreground">Directory Official Domain (Server)</span>
+                        <span className="font-mono font-bold text-foreground">
+                          @{claimEligibility.domainMatch.officialDomain}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between py-1 border-b border-border/50">
                       <span className="text-muted-foreground">Role</span>
                       <span className="font-semibold text-foreground">{activeClaim.claimantRole}</span>
@@ -699,22 +1012,41 @@ export default function AdminVerificationsPage() {
 
                   {activeClaim.status === 'pending_review' ? (
                     <div className="space-y-3 pt-2 border-t border-border">
+                      <div
+                        className={`p-2.5 rounded-lg border text-xs leading-snug ${
+                          activeClaimApprovalEvaluation.canApprove
+                            ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-800 dark:text-emerald-300'
+                            : 'bg-destructive/10 border-destructive/25 text-destructive'
+                        }`}
+                      >
+                        <div className="font-bold mb-0.5">
+                          {activeClaimApprovalEvaluation.canApprove
+                            ? 'Server Verification Gate: Eligible for Admin Review'
+                            : 'Server Verification Gate: Approval Blocked'}
+                        </div>
+                        <div>{activeClaimApprovalEvaluation.reason}</div>
+                      </div>
                       <div>
                         <label className="text-xs font-bold text-foreground block mb-1">
-                          Reviewer Notes (Required for Rejection)
+                          Reviewer Verification Notes (Required — min 10 chars to Approve, min 5 to Reject)
                         </label>
                         <textarea
                           rows={2}
                           value={reviewerNotes}
                           onChange={(e) => setReviewerNotes(e.target.value)}
-                          placeholder="e.g. Verified DSD registration number and confirmed principal callback."
+                          placeholder="e.g. Verified DSD registration number and confirmed principal callback on directory phone."
                           className="w-full text-xs p-2.5 rounded-lg border border-border bg-background text-foreground"
                         />
                       </div>
                       <div className="flex gap-2">
                         <Button
                           type="button"
-                          disabled={actionLoading}
+                          disabled={
+                            actionLoading ||
+                            loadingClaimEligibility ||
+                            !activeClaimApprovalEvaluation.canApprove ||
+                            reviewerNotes.trim().length < 10
+                          }
                           onClick={() => handleApproveClaim(activeClaim)}
                           className="flex-1 h-10 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white"
                         >
@@ -736,7 +1068,7 @@ export default function AdminVerificationsPage() {
                   ) : (
                     <div className="p-3 rounded-lg bg-muted/40 border border-border text-xs space-y-1">
                       <div className="font-bold text-foreground">
-                        Decision: {activeClaim.status === 'approved' ? 'Approved & Locked' : 'Rejected'}
+                        Decision: {activeClaim.status === 'approved' ? 'Approved by Administrator & Locked' : 'Rejected by Administrator'}
                       </div>
                       {activeClaim.reviewNotes && (
                         <p className="text-muted-foreground">{activeClaim.reviewNotes}</p>
@@ -1128,10 +1460,15 @@ export default function AdminVerificationsPage() {
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     Live OTP Active ({gatewayStatus.activePhoneProvider.replace(/_/g, ' ')})
                   </span>
-                ) : (
+                ) : gatewayStatus?.sandboxOtpAllowed ? (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20 text-xs font-bold text-amber-800 dark:text-amber-300">
                     <Clock className="w-3.5 h-3.5" />
-                    Sandbox Preview Mode (Add any provider below to go live)
+                    Dev Sandbox Mode Active (ALLOW_DEV_OTP_SANDBOX=true)
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-destructive/10 border border-destructive/20 text-xs font-bold text-destructive">
+                    <ShieldAlert className="w-3.5 h-3.5" />
+                    Phone OTP Fail-Closed (Configure a live provider below)
                   </span>
                 )}
               </div>

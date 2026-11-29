@@ -1,25 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { removeCustomPreschoolBySlug, upsertCustomPreschool } from '@/lib/preschool-pool';
 import {
+  getVerificationPersistenceAdapter,
+  type PersistentVerifiedOwnershipDoc,
+  PrivilegedFirestorePermissionError,
   validateVerificationProof,
   verifyFirebaseBearerToken,
 } from '@/lib/server-verification-store';
-
-interface VerifiedClaimCacheRecord {
-  schoolSlug: string;
-  ownerUid: string;
-  ownerName: string;
-  verificationMethod: string;
-  updatedAt: string;
-}
-
-const globalForClaims = globalThis as unknown as {
-  __nurserynetVerifiedClaims?: Map<string, VerifiedClaimCacheRecord>;
-};
-
-const verifiedClaimsCache =
-  globalForClaims.__nurserynetVerifiedClaims ??
-  (globalForClaims.__nurserynetVerifiedClaims = new Map<string, VerifiedClaimCacheRecord>());
+import { sanitizeFirestoreId } from '@/lib/ownership-verification';
 
 export async function POST(req: NextRequest) {
   try {
@@ -54,14 +42,41 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const existingLock = verifiedClaimsCache.get(nurserySlug);
+    const cleanSlug = sanitizeFirestoreId(nurserySlug);
+    const adapter = getVerificationPersistenceAdapter();
+
+    let existingLock: PersistentVerifiedOwnershipDoc | null = null;
+    try {
+      existingLock = await adapter.getDoc<PersistentVerifiedOwnershipDoc>(
+        'verified_ownerships',
+        cleanSlug
+      );
+    } catch (err) {
+      if (!(err instanceof PrivilegedFirestorePermissionError) || !caller.isAdmin) {
+        throw err;
+      }
+    }
+
+    let validProof = null;
+    if (verificationProofHash && typeof verificationProofHash === 'string') {
+      try {
+        validProof = await validateVerificationProof(
+          verificationProofHash,
+          caller.uid,
+          cleanSlug
+        );
+      } catch (err) {
+        if (!(err instanceof PrivilegedFirestorePermissionError) || !caller.isAdmin) {
+          throw err;
+        }
+      }
+    }
 
     // Authorization gate:
-    // 1. Platform Admin can always publish approved manual claims or ownership transfers.
-    // 2. Already-verified owner of this slug can publish listing edits.
-    // 3. New instant claim must present a valid server-issued verificationProofHash bound to (caller.uid, nurserySlug).
+    // 1. Platform Admin can publish approved manual claims or ownership transfers.
+    // 2. Already-verified owner of this slug in verified_ownerships can publish listing edits.
+    // 3. New claim must present a valid persistent server-stored verification proof bound to (caller.uid, cleanSlug).
     const isExistingOwner = Boolean(existingLock && existingLock.ownerUid === caller.uid);
-    const validProof = validateVerificationProof(verificationProofHash, caller.uid, nurserySlug);
 
     if (!caller.isAdmin && !isExistingOwner && !validProof) {
       return NextResponse.json(
@@ -69,7 +84,7 @@ export async function POST(req: NextRequest) {
           error:
             existingLock && existingLock.ownerUid !== caller.uid
               ? 'This preschool listing is locked to another verified owner. Please submit an Ownership Dispute if you represent this school.'
-              : 'Verification proof required. Complete Official Domain Match, Listed Phone OTP, or wait for Admin approval before publishing.',
+              : 'Authoritative server verification proof required. Complete Official Domain Match, Listed Phone OTP, or wait for Admin approval before publishing.',
         },
         { status: 403 }
       );
@@ -80,25 +95,29 @@ export async function POST(req: NextRequest) {
         ? ownerUidOverride.trim()
         : existingLock?.ownerUid || caller.uid;
 
+    const resolvedMethod =
+      validProof?.verificationMethod ||
+      existingLock?.verificationMethod ||
+      (caller.isAdmin && verificationMethod ? verificationMethod : 'admin_document_review');
+
     let savedPreschool: any = null;
     if (preschoolData && typeof preschoolData === 'object') {
       savedPreschool = upsertCustomPreschool(
         {
           ...preschoolData,
-          slug: nurserySlug,
-          id: nurserySlug,
+          slug: cleanSlug,
+          id: cleanSlug,
           previousSlug,
           previousName,
           replaceAllForOwner: false,
-          name: preschoolData.name || nurseryName || nurserySlug,
+          name: preschoolData.name || nurseryName || cleanSlug,
           phone: preschoolData.phone || ownerPhone || '',
           email: preschoolData.email || ownerEmail || '',
           principal: ownerName
             ? `${ownerName} (${role || 'Owner / Principal'})`
             : preschoolData.principal || 'Verified Principal',
           ownerUid: effectiveOwnerUid,
-          verificationMethod:
-            verificationMethod || validProof?.method || existingLock?.verificationMethod || 'admin_document_review',
+          verificationMethod: resolvedMethod,
           lockStatus: 'locked',
           isClaimed: true,
           isVerified: true,
@@ -106,20 +125,6 @@ export async function POST(req: NextRequest) {
         previousSlug
       );
     }
-
-    if (previousSlug && previousSlug !== nurserySlug && (caller.isAdmin || isExistingOwner)) {
-      verifiedClaimsCache.delete(previousSlug);
-    }
-
-    const finalSlug = savedPreschool?.slug || nurserySlug;
-    verifiedClaimsCache.set(finalSlug, {
-      schoolSlug: finalSlug,
-      ownerUid: effectiveOwnerUid,
-      ownerName: ownerName || caller.displayName,
-      verificationMethod:
-        verificationMethod || validProof?.method || existingLock?.verificationMethod || 'admin_document_review',
-      updatedAt: new Date().toISOString(),
-    });
 
     return NextResponse.json(
       {
@@ -132,6 +137,16 @@ export async function POST(req: NextRequest) {
       { status: 200 }
     );
   } catch (err) {
+    if (err instanceof PrivilegedFirestorePermissionError) {
+      return NextResponse.json(
+        {
+          error:
+            'Server-side ownership verification check failed because the runtime service account lacks Firestore IAM permissions (roles/datastore.user). Failing closed.',
+          code: err.code,
+        },
+        { status: 503 }
+      );
+    }
     console.error('[/api/claim] error:', err);
     return NextResponse.json({ error: 'Failed to process verified listing update.' }, { status: 500 });
   }
@@ -150,7 +165,21 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ error: 'Slug is required.' }, { status: 400 });
     }
 
-    const existingLock = verifiedClaimsCache.get(slug);
+    const cleanSlug = sanitizeFirestoreId(slug);
+    const adapter = getVerificationPersistenceAdapter();
+
+    let existingLock: PersistentVerifiedOwnershipDoc | null = null;
+    try {
+      existingLock = await adapter.getDoc<PersistentVerifiedOwnershipDoc>(
+        'verified_ownerships',
+        cleanSlug
+      );
+    } catch (err) {
+      if (!(err instanceof PrivilegedFirestorePermissionError) || !caller.isAdmin) {
+        throw err;
+      }
+    }
+
     if (!caller.isAdmin && (!existingLock || existingLock.ownerUid !== caller.uid)) {
       return NextResponse.json(
         { error: 'Only a Platform Admin or the verified owner may remove this custom listing.' },
@@ -158,10 +187,19 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    verifiedClaimsCache.delete(slug);
-    removeCustomPreschoolBySlug(slug);
-    return NextResponse.json({ success: true, removedSlug: slug });
-  } catch {
+    removeCustomPreschoolBySlug(cleanSlug);
+    return NextResponse.json({ success: true, removedSlug: cleanSlug });
+  } catch (err) {
+    if (err instanceof PrivilegedFirestorePermissionError) {
+      return NextResponse.json(
+        {
+          error:
+            'Server-side ownership check failed because the runtime service account lacks Firestore IAM permissions (roles/datastore.user).',
+          code: err.code,
+        },
+        { status: 503 }
+      );
+    }
     return NextResponse.json({ error: 'Failed to remove listing.' }, { status: 500 });
   }
 }
@@ -170,20 +208,33 @@ export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const slug = searchParams.get('slug');
 
-  if (slug) {
-    const claim = verifiedClaimsCache.get(slug);
-    if (!claim) {
+  if (!slug) {
+    return NextResponse.json({ error: 'slug query parameter is required.' }, { status: 400 });
+  }
+
+  try {
+    const cleanSlug = sanitizeFirestoreId(slug);
+    const adapter = getVerificationPersistenceAdapter();
+    const lock = await adapter.getDoc<PersistentVerifiedOwnershipDoc>(
+      'verified_ownerships',
+      cleanSlug
+    );
+    if (!lock) {
       return NextResponse.json({ claimed: false });
     }
     return NextResponse.json({
       claimed: true,
-      schoolSlug: claim.schoolSlug,
-      verificationMethod: claim.verificationMethod,
-      updatedAt: claim.updatedAt,
+      schoolSlug: lock.schoolSlug,
+      verificationMethod: lock.verificationMethod,
+      updatedAt: lock.updatedAt,
     });
+  } catch (err) {
+    if (err instanceof PrivilegedFirestorePermissionError) {
+      return NextResponse.json(
+        { claimed: false, persistentStoreUnavailable: true },
+        { status: 503 }
+      );
+    }
+    return NextResponse.json({ claimed: false }, { status: 500 });
   }
-
-  return NextResponse.json({
-    totalVerifiedLocks: verifiedClaimsCache.size,
-  });
 }

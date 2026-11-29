@@ -61,6 +61,30 @@ export function truncateString(value: string | undefined | null, maxLen: number)
   return value.trim().slice(0, maxLen);
 }
 
+const STRICT_DNS_DOMAIN_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+const STRICT_TLD_REGEX = /^.+\.[a-z]{2,}$/;
+
+export function isValidDnsDomainFormat(domain?: string | null): boolean {
+  if (!domain || typeof domain !== 'string') return false;
+  const cleaned = domain.trim().toLowerCase();
+  if (cleaned.length < 4 || cleaned.length > 160) return false;
+  return STRICT_DNS_DOMAIN_REGEX.test(cleaned) && STRICT_TLD_REGEX.test(cleaned);
+}
+
+export function isFreeWebmailDomain(domain?: string | null): boolean {
+  if (!domain || typeof domain !== 'string') return false;
+  const cleaned = domain.trim().toLowerCase();
+  if (!cleaned) return false;
+  if (FREE_WEBMAIL_DOMAINS.has(cleaned)) return true;
+  for (const webmail of FREE_WEBMAIL_DOMAINS) {
+    if (cleaned.endsWith(`.${webmail}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Extracts a clean, registrable domain from an official school website URL.
  * Returns null for social media pages, invalid URLs, or consumer webmail hosts.
@@ -78,6 +102,7 @@ export function extractOfficialSchoolDomain(websiteUrl?: string | null): string 
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
     if (!host || !host.includes('.') || host === 'localhost') return null;
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return null;
+    if (!isValidDnsDomainFormat(host)) return null;
 
     if (
       SOCIAL_HOST_PATTERNS.some(
@@ -87,7 +112,7 @@ export function extractOfficialSchoolDomain(websiteUrl?: string | null): string 
       return null;
     }
 
-    if (FREE_WEBMAIL_DOMAINS.has(host)) {
+    if (isFreeWebmailDomain(host)) {
       return null;
     }
 
@@ -102,24 +127,58 @@ export function extractEmailDomain(email?: string | null): string | null {
   const parts = email.trim().toLowerCase().split('@');
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
   const domain = parts[1];
-  if (!/^[a-z0-9][a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) return null;
+  if (!isValidDnsDomainFormat(domain)) return null;
   return domain;
+}
+
+/**
+ * Verifies whether an email domain matches a school's authoritative domain (exact match or valid subdomain).
+ * Mirrors the exact domain policy enforced in `firestore.rules` (`authEmailMatchesDomain`).
+ */
+export function doesEmailDomainMatchOfficialDomain(
+  emailDomain?: string | null,
+  officialDomain?: string | null
+): boolean {
+  if (!emailDomain || !officialDomain) return false;
+  const cleanEmailDom = emailDomain.trim().toLowerCase();
+  const cleanOfficialDom = officialDomain.trim().toLowerCase();
+
+  if (!isValidDnsDomainFormat(cleanEmailDom) || !isValidDnsDomainFormat(cleanOfficialDom)) {
+    return false;
+  }
+  if (isFreeWebmailDomain(cleanEmailDom) || isFreeWebmailDomain(cleanOfficialDom)) {
+    return false;
+  }
+
+  return (
+    cleanEmailDom === cleanOfficialDom ||
+    (cleanEmailDom.length > cleanOfficialDom.length + 1 &&
+      cleanEmailDom.endsWith(`.${cleanOfficialDom}`))
+  );
 }
 
 export function isOfficialEmailDomainMatch(
   userEmail?: string | null,
-  schoolWebsiteUrl?: string | null
+  schoolWebsiteUrl?: string | null,
+  claimedDomain?: string | null
 ): { matched: boolean; officialDomain: string | null; emailDomain: string | null; isWebmail: boolean } {
   const officialDomain = extractOfficialSchoolDomain(schoolWebsiteUrl);
   const emailDomain = extractEmailDomain(userEmail);
-  const isWebmail = Boolean(emailDomain && FREE_WEBMAIL_DOMAINS.has(emailDomain));
+  const isWebmail = Boolean(emailDomain && isFreeWebmailDomain(emailDomain));
 
   if (!officialDomain || !emailDomain || isWebmail) {
     return { matched: false, officialDomain, emailDomain, isWebmail };
   }
 
-  const matched =
-    emailDomain === officialDomain || emailDomain.endsWith(`.${officialDomain}`);
+  // Prevent claimant from redefining the school's authoritative domain
+  if (claimedDomain && claimedDomain.trim()) {
+    const cleanClaimed = claimedDomain.trim().toLowerCase();
+    if (cleanClaimed !== officialDomain) {
+      return { matched: false, officialDomain, emailDomain, isWebmail };
+    }
+  }
+
+  const matched = doesEmailDomainMatchOfficialDomain(emailDomain, officialDomain);
   return { matched, officialDomain, emailDomain, isWebmail };
 }
 

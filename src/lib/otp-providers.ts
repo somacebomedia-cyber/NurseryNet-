@@ -31,6 +31,7 @@ export interface ProviderStatusItem {
 
 export interface GatewayStatusSummary {
   livePhoneDeliveryConfigured: boolean;
+  sandboxOtpAllowed: boolean;
   activePhoneProvider: DirectProviderId;
   liveEmailConfigured: boolean;
   activeEmailProvider: DirectProviderId;
@@ -50,6 +51,19 @@ const FETCH_TIMEOUT_MS = 10_000;
 
 function envTrim(name: string): string {
   return (process.env[name] || '').trim();
+}
+
+/**
+ * Sandbox OTP preview mode is strictly forbidden in production (`NODE_ENV === 'production'`).
+ * Even in non-production environments, it requires an explicit development-only server
+ * environment configuration (`ALLOW_DEV_OTP_SANDBOX=true`).
+ * Client request parameters can never influence this check.
+ */
+export function isSandboxOtpAllowed(): boolean {
+  if (process.env.NODE_ENV === 'production') {
+    return false;
+  }
+  return envTrim('ALLOW_DEV_OTP_SANDBOX').toLowerCase() === 'true';
 }
 
 function isValidMetaPhoneNumberId(id: string): boolean {
@@ -151,6 +165,20 @@ function hasEmailWebhook(): boolean {
   return isValidSafeHttpsWebhookUrl(envTrim('EMAIL_OTP_WEBHOOK_URL'));
 }
 
+export function hasLivePhoneOtpProvider(): boolean {
+  return (
+    hasMetaWhatsApp() ||
+    hasTwilioWhatsApp() ||
+    hasTwilioSms() ||
+    hasClickatellSms() ||
+    hasPhoneWebhook()
+  );
+}
+
+export function isPhoneOtpDispatchAvailable(): boolean {
+  return hasLivePhoneOtpProvider() || isSandboxOtpAllowed();
+}
+
 /**
  * Returns non-sensitive boolean configuration status for the Admin Console.
  * NEVER exposes API keys, tokens, or partial credentials.
@@ -215,6 +243,7 @@ export function getMessagingGatewayStatus(): GatewayStatusSummary {
 
   return {
     livePhoneDeliveryConfigured: activePhoneProvider !== 'sandbox_preview',
+    sandboxOtpAllowed: isSandboxOtpAllowed(),
     activePhoneProvider,
     liveEmailConfigured: activeEmailProvider !== 'sandbox_preview',
     activeEmailProvider,
@@ -557,13 +586,26 @@ export async function dispatchPhoneOtpDirect(params: {
   }
 
   if (candidates.length === 0) {
+    if (!isSandboxOtpAllowed()) {
+      return {
+        ok: false,
+        deliveryMode: 'live',
+        provider: 'sandbox_preview',
+        providerLabel: 'Phone OTP Unavailable',
+        providerNote:
+          'Live SMS/WhatsApp verification gateway is not configured on this server.',
+        error:
+          'Live phone OTP verification is currently unavailable because no SMS or WhatsApp provider credentials are configured. Please verify via Official Domain or Manual Document Review.',
+      };
+    }
+
     return {
       ok: true,
       deliveryMode: 'sandbox_preview',
       provider: 'sandbox_preview',
-      providerLabel: 'Sandbox Preview Mode',
+      providerLabel: 'Development Sandbox Preview Mode',
       providerNote:
-        'No live WhatsApp or SMS provider keys are configured yet — showing sandbox code for testing.',
+        'Development-only sandbox mode (ALLOW_DEV_OTP_SANDBOX=true). Never enabled in production.',
     };
   }
 

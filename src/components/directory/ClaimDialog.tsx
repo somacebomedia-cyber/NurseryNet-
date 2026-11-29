@@ -296,7 +296,11 @@ export default function ClaimDialog({
       setMaskedPhone(data.maskedPhone);
       setOtpExpiresAt(data.expiresAt);
       setResendCooldown(data.cooldownSeconds || 45);
-      setSandboxPreviewCode(data.sandboxPreviewCode || null);
+      setSandboxPreviewCode(
+        process.env.NODE_ENV !== 'production' && typeof data.sandboxPreviewCode === 'string'
+          ? data.sandboxPreviewCode
+          : null
+      );
       setProviderNote(data.providerNote || null);
 
       toast({
@@ -347,7 +351,7 @@ export default function ClaimDialog({
         return;
       }
 
-      // Atomically commit claim + locked verified_ownership + audit log in Firestore
+      // Record pending_review claim + claim_submitted audit log in Firestore
       const { claimId } = await completeInstantVerifiedClaim({
         schoolSlug,
         schoolName: preschool.name,
@@ -373,53 +377,30 @@ export default function ClaimDialog({
         verificationProofHash: verifyData.verificationProofHash,
       });
 
-      // Keep local Owner Portal & server directory pool synced with cryptographic proof
-      const syncedSchool = await syncOwnerProfileToDirectory({
-        previousSlug: schoolSlug,
-        previousName: preschool.name,
-        schoolName: preschool.name,
-        city: preschool.city || preschool.municipality,
-        province: String(preschool.province || 'KwaZulu-Natal'),
-        address: preschool.address,
-        monthlyFeeZAR: preschool.monthlyFeeZAR || 950,
-        operatingHours: preschool.operatingHours || '07:00 – 17:00',
-        curriculum: preschool.curriculum,
-        websiteUrl: preschool.websiteUrl,
-        images: schoolImages,
-        whatsappPhone: preschool.phone || contactPhone,
-        email: preschool.email || user.email,
-        ownerName: ownerName.trim() || user.name,
-        role,
-        ownerUid: user.uid,
-        verificationMethod: method,
-        verificationProofHash: verifyData.verificationProofHash,
-      });
-
-      setResultState({ type: 'instant_verified', claimId, method });
+      setResultState({ type: 'pending_review', claimId, method });
       toast({
-        title: 'Ownership Verified & Locked!',
-        description: `${preschool.name} is now locked to your verified account.`,
+        title: 'Submitted for Verification Review',
+        description: `Your claim (${claimId}) is queued for the NurseryNet Verification Team before locking ownership.`,
       });
 
-      if (onClaimSuccess) {
-        onClaimSuccess(
-          {
-            ...syncedSchool,
-            ownerUid: user.uid,
-            ownerDisplayName: ownerName.trim() || user.name,
-            verificationMethod: method,
-            lockStatus: 'locked',
-            isClaimed: true,
-            isVerified: true,
-          },
-          schoolSlug
-        );
-      }
+      // Non-blocking admin email alert if Resend direct integration is configured
+      void fetch('/api/verification/notify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          eventType: 'manual_claim',
+          schoolName: preschool.name,
+          referenceId: claimId,
+        }),
+      }).catch(() => {});
     } catch (err: any) {
       setErrorMessage(
         err?.message?.includes('PERMISSION_DENIED')
           ? 'This preschool may already be claimed or your email domain did not match security rules.'
-          : 'Verification succeeded on the server, but saving the ownership lock failed. Please try again.'
+          : 'Verification challenge completed, but submitting the ownership claim failed. Please try again.'
       );
     } finally {
       setVerifyingChallenge(false);
@@ -1189,12 +1170,12 @@ export default function ClaimDialog({
                       </Button>
                     </div>
 
-                    {sandboxPreviewCode && (
+                    {process.env.NODE_ENV !== 'production' && sandboxPreviewCode && (
                       <div className="p-3 rounded-lg bg-primary/5 border border-primary/25 text-xs space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-bold text-primary flex items-center gap-1.5">
                             <KeyRound className="w-3.5 h-3.5" />
-                            <span>Sandbox Preview OTP Code</span>
+                            <span>Development Sandbox OTP Code</span>
                           </span>
                           <span className="font-mono text-sm font-extrabold tracking-widest text-foreground tabular-nums">
                             {sandboxPreviewCode}
@@ -1235,7 +1216,7 @@ export default function ClaimDialog({
                             {verifyingChallenge ? (
                               <Loader2 className="w-4 h-4 animate-spin" />
                             ) : (
-                              'Verify & Lock'
+                              'Submit Claim'
                             )}
                           </Button>
                         </div>
@@ -1249,7 +1230,7 @@ export default function ClaimDialog({
                     onClick={() => setSelectedMethod('admin_document_review')}
                     className="w-full h-9 text-xs font-bold"
                   >
-                    No Listed Phone on File — Continue with Manual Document Review
+                    Continue with Manual Document Review
                   </Button>
                 )}
               </div>

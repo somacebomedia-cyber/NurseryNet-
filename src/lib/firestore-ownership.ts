@@ -287,8 +287,10 @@ export function formatFirestoreTime(ts: Timestamp | string | null | undefined): 
 }
 
 /**
- * Atomically records an instant-verified ownership claim (Domain Match or Listed Phone OTP),
- * creates the locked VerifiedOwnership record, and appends an immutable audit log entry.
+ * Records a domain_match or phone_otp ownership claim with status 'pending_review'
+ * and appends a 'claim_submitted' audit log entry.
+ * Under Phase 1A hardened Firestore rules, non-admin clients never write directly to
+ * verified_ownerships or self-approve claims.
  */
 export async function completeInstantVerifiedClaim(params: {
   schoolSlug: string;
@@ -331,11 +333,14 @@ export async function completeInstantVerifiedClaim(params: {
     claimantPhone: truncateString(params.claimantPhone, 32),
     claimantRole: truncateString(params.claimantRole, 80),
     verificationMethod: params.verificationMethod,
-    status: 'approved',
+    status: 'pending_review',
     verificationProofHash: params.verificationProofHash.slice(0, 64),
     createdAt: now,
     updatedAt: now,
   };
+  if (params.npoNumber) {
+    claimDoc.npoNumber = truncateString(params.npoNumber, 80);
+  }
   if (params.verifiedDomain) {
     claimDoc.verifiedDomain = truncateString(params.verifiedDomain, 160);
   }
@@ -343,49 +348,17 @@ export async function completeInstantVerifiedClaim(params: {
     claimDoc.maskedTargetPhone = truncateString(params.maskedTargetPhone, 40);
   }
 
-  const sanitizedImages = Array.isArray(params.images)
-    ? params.images.filter((u) => typeof u === 'string' && u.length <= 500).slice(0, 4)
-    : [];
-
-  const ownershipDoc: Record<string, unknown> = {
-    schoolSlug: cleanSlug,
-    schoolName: truncateString(params.schoolName, 160),
-    ownerUid: sanitizeFirestoreId(params.claimantUid),
-    ownerDisplayName: truncateString(params.claimantName, 120),
-    ownerRole: truncateString(params.claimantRole, 80),
-    verificationMethod: params.verificationMethod,
-    sourceClaimId: claimId,
-    verificationProofHash: params.verificationProofHash.slice(0, 64),
-    lockStatus: 'locked',
-    city: truncateString(params.city, 100),
-    province: truncateString(params.province, 80),
-    address: truncateString(params.address, 240),
-    monthlyFeeZAR: Math.min(50000, Math.max(0, Number(params.monthlyFeeZAR) || 950)),
-    operatingHours: truncateString(params.operatingHours || '07:00 – 17:00', 80),
-    curriculum: truncateString(params.curriculum || 'Play-Based', 80),
-    websiteUrl: truncateString(params.websiteUrl, 300),
-    npoNumber: truncateString(params.npoNumber, 64),
-    publicContactPhone: truncateString(params.publicContactPhone, 32),
-    publicContactEmail: truncateString(params.publicContactEmail, 200),
-    images: sanitizedImages,
-    verifiedAt: now,
-    updatedAt: now,
-  };
-  if (params.verifiedDomain) {
-    ownershipDoc.verifiedDomain = truncateString(params.verifiedDomain, 160);
-  }
-
   const auditDoc = {
     logId,
     schoolSlug: cleanSlug,
     schoolName: truncateString(params.schoolName, 160),
-    action: 'claim_auto_verified',
+    action: 'claim_submitted',
     actorUid: sanitizeFirestoreId(params.claimantUid),
     actorName: truncateString(params.claimantName, 120),
     details: truncateString(
       params.verificationMethod === 'domain_match'
-        ? `Auto-verified via official school domain (@${params.verifiedDomain}) and locked to owner.`
-        : `Auto-verified via 6-digit OTP to listed phone (${params.maskedTargetPhone}) and locked to owner.`,
+        ? `Ownership claim submitted with domain challenge (@${params.verifiedDomain}); queued for administrator verification and lock approval.`
+        : `Ownership claim submitted with listed-phone OTP challenge (${params.maskedTargetPhone}); queued for administrator verification and lock approval.`,
       600
     ),
     createdAt: now,
@@ -394,12 +367,11 @@ export async function completeInstantVerifiedClaim(params: {
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'ownership_claims', claimId), claimDoc);
-    batch.set(doc(db, 'verified_ownerships', cleanSlug), ownershipDoc);
     batch.set(doc(db, 'verification_audit_logs', logId), auditDoc);
     await batch.commit();
     return { claimId, schoolSlug: cleanSlug };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `verified_ownerships/${cleanSlug}`);
+    handleFirestoreError(error, OperationType.CREATE, `ownership_claims/${claimId}`);
   }
 }
 
@@ -590,65 +562,61 @@ export async function submitOwnershipDispute(params: {
 }
 
 /**
- * Admin Action: Approve a pending manual document claim and lock ownership to the claimant.
+ * Admin / Server-Authoritative Action: Approve a pending ownership claim and lock ownership to the claimant.
+ *
+ * Security invariants (Phase 1B Parts G, H, I):
+ * 1. The browser NEVER creates `verified_ownerships/{schoolSlug}`.
+ * 2. All approval and ownership lock creation is executed on the server via `/api/verification/approve-claim`
+ *    inside an atomic Firestore transaction.
+ * 3. For `phone_otp` claims, the server independently retrieves persistent verification evidence from
+ *    `verification_proofs` and `verification_challenges` (never trusting client-supplied `verificationProofHash`,
+ *    and not requiring DSD/NPO/CIPC registration numbers when valid persistent OTP evidence exists).
+ *    If persistent OTP evidence is absent, expired, or consumed, approval fails closed.
+ * 4. For `domain_match` claims, the server independently verifies the claimant's email against the
+ *    school's authoritative website domain from the directory pool.
+ * 5. For `admin_document_review` claims, the server verifies administrator authorization and documentary
+ *    evidence and records the lock strictly as `admin_document_review`.
  */
 export async function adminApproveManualClaim(params: {
   claim: OwnershipClaimRecord;
   adminUid: string;
   adminName: string;
-  reviewNotes?: string;
+  reviewNotes: string;
+  adminIdToken?: string | null;
 }): Promise<void> {
+  const trimmedNotes = (params.reviewNotes || '').trim();
+  if (trimmedNotes.length < 10) {
+    throw new Error(
+      'Administrator review notes (minimum 10 characters) are required to approve an ownership claim.'
+    );
+  }
+
+  if (!params.adminIdToken) {
+    throw new Error('Verified administrator authentication token is required for server-side approval.');
+  }
+
   const cleanSlug = sanitizeFirestoreId(params.claim.schoolSlug);
-  const logId = makeUniqueId('log');
-  const now = serverTimestamp();
 
-  const ownershipDoc = {
-    schoolSlug: cleanSlug,
-    schoolName: truncateString(params.claim.schoolName, 160),
-    ownerUid: sanitizeFirestoreId(params.claim.claimantUid),
-    ownerDisplayName: truncateString(params.claim.claimantName, 120),
-    ownerRole: truncateString(params.claim.claimantRole, 80),
-    verificationMethod: 'admin_document_review' as const,
-    sourceClaimId: sanitizeFirestoreId(params.claim.claimId),
-    lockStatus: 'locked' as const,
-    city: truncateString(params.claim.city, 100),
-    province: truncateString(params.claim.province, 80),
-    npoNumber: truncateString(params.claim.npoNumber, 64),
-    publicContactPhone: truncateString(params.claim.claimantPhone, 32),
-    publicContactEmail: truncateString(params.claim.claimantEmail, 200),
-    verifiedAt: now,
-    updatedAt: now,
-  };
+  const response = await fetch('/api/verification/approve-claim', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.adminIdToken}`,
+    },
+    body: JSON.stringify({
+      claimId: params.claim.claimId,
+      schoolSlug: cleanSlug,
+      reviewNotes: trimmedNotes,
+      proofId: params.claim.verificationProofHash || undefined,
+    }),
+  });
 
-  const auditDoc = {
-    logId,
-    schoolSlug: cleanSlug,
-    schoolName: truncateString(params.claim.schoolName, 160),
-    action: 'claim_approved',
-    actorUid: sanitizeFirestoreId(params.adminUid),
-    actorName: truncateString(params.adminName, 120),
-    details: truncateString(
-      `Admin approved manual document claim for ${params.claim.claimantName}. ${
-        params.reviewNotes ? `Notes: ${params.reviewNotes}` : ''
-      }`,
-      600
-    ),
-    createdAt: now,
-  };
-
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'ownership_claims', params.claim.claimId), {
-      status: 'approved',
-      reviewNotes: truncateString(params.reviewNotes || 'Approved by NurseryNet Verification Team.', 1000),
-      reviewedBy: sanitizeFirestoreId(params.adminUid),
-      updatedAt: now,
-    });
-    batch.set(doc(db, 'verified_ownerships', cleanSlug), ownershipDoc);
-    batch.set(doc(db, 'verification_audit_logs', logId), auditDoc);
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `ownership_claims/${params.claim.claimId}`);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.success) {
+    throw new Error(
+      data?.error ||
+        'Server-side ownership approval failed. Verification evidence could not be validated or server persistence is unavailable.'
+    );
   }
 }
 
